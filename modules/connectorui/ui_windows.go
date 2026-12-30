@@ -22,6 +22,8 @@ import (
 	"unsafe"
 )
 
+const connectorTitle = "DDDA Community Connector"
+
 var user = windows.NewLazySystemDLL("user32.dll")
 var create = user.NewProc("CreateWindowExW")
 var send = user.NewProc("SendMessageW")
@@ -324,7 +326,7 @@ func windowProc(h uintptr, msg uint32, w, l uintptr) (result uintptr) {
 			}
 			m, e := systemManager()
 			if e == nil {
-				if _, e = os.Stat(m.Journal); e == nil && message(h, "Hosts recovery is still pending. Exit anyway and recover on the next launch?", "DDDA Connector", 0x34) != 6 {
+				if _, e = os.Stat(m.Journal); e == nil && message(h, "Hosts recovery is still pending. Exit anyway and recover on the next launch?", connectorTitle, 0x34) != 6 {
 					a.wantClose = false
 					return 0
 				}
@@ -347,7 +349,7 @@ func createWindow(a *app, visible bool) error {
 	wc := windowClass{Procedure: windows.NewCallback(windowProc), Instance: instance, Cursor: cursor, Background: 6, ClassName: name}
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	user.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
-	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf("DDDA Connector — experimental Phase 4A"))), 0x00CA0000, 200, 200, 640, 390, 0, 0, instance, 0)
+	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(utf(connectorTitle))), 0x00CA0000, 200, 200, 640, 390, 0, 0, instance, 0)
 	if h == 0 {
 		return errors.New("native window creation failed")
 	}
@@ -391,7 +393,7 @@ func Main(args []string) int {
 		path := filepath.Join(filepath.Dir(exe), "connector.json")
 		if _, e = os.Stat(path); e == nil {
 			if access.ReadPrivateJSON(path, 65536, &a.cfg) != nil {
-				message(0, "Invalid connector.json. Secrets are not accepted in configuration.", "DDDA Connector", 0x10)
+				message(0, "Invalid connector.json. Secrets are not accepted in configuration.", connectorTitle, 0x10)
 				return 2
 			}
 		}

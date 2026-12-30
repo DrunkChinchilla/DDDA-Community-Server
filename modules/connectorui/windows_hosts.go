@@ -157,14 +157,14 @@ func helper(args []string) int {
 	lease := values["--lease"]
 	switch values["--hosts-action"] {
 	case "apply":
-		if message(0, "Allow this one change?\r\n\r\ngame-server-dd.gog.com -> 127.0.0.1\r\n\r\nIf hosts is missing, create it temporarily. Only the connector-owned entry will be restored on disconnect. A crash may require recovery on the next launch. No other GOG services are redirected.", "DDDA Connector hosts consent", 0x24) != 6 {
+		if message(0, "Allow this one change?\r\n\r\ngame-server-dd.gog.com -> 127.0.0.1\r\n\r\nIf hosts is missing, create it temporarily. Only the connector-owned entry will be restored on disconnect. A crash may require recovery on the next launch. No other GOG services are redirected.", connectorTitle+" hosts consent", 0x24) != 6 {
 			return 3
 		}
 		e = m.Apply(lease, hostsfile.Owner{PID: uint32(pid), Created: created})
 	case "restore":
 		e = m.Restore(lease)
 	case "recover":
-		if message(0, "Recover only DDDA Connector-owned redirection? Unrelated hosts entries will be preserved.", "DDDA Connector recovery", 0x24) != 6 {
+		if message(0, "Recover only "+connectorTitle+"-owned redirection? Unrelated hosts entries will be preserved.", connectorTitle+" recovery", 0x24) != 6 {
 			return 3
 		}
 		e = m.RecoverOwned(hostsfile.Owner{PID: uint32(pid), Created: created})
