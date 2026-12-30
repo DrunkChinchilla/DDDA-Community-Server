@@ -1,0 +1,10 @@
+{
+ "schema":1,"listen":"@LISTEN@","mode":"community",
+ "participants":"/var/lib/ddda5a/pair01/participants.json",
+ "keys":"/var/lib/ddda5a/pair01/access-keys.json",
+ "database":"/var/lib/ddda5b/world.community.db",
+ "trace":"/var/log/ddda5b/@RUN@/community.jsonl",
+ "empty_unknown_userareas":true,
+ "gateway_cert":"/etc/ddda5a/gateway.crt","gateway_key":"/etc/ddda5a/gateway.key",
+ "native_cert":"/etc/ddda5a/native.crt","native_key":"/etc/ddda5a/native.key"
+}
