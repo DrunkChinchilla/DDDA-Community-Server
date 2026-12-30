@@ -1,0 +1,13 @@
+[Unit]
+Description=Clean completed DDDA Community diagnostic runs and check disk space
+
+[Service]
+Type=oneshot
+User=ddda5a
+Group=ddda5a
+EnvironmentFile=/etc/ddda5a/azure.env
+ExecStart=/opt/ddda5b/clean-logs.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/ddda5b

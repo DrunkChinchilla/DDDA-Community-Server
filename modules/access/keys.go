@@ -6,11 +6,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,27 +159,7 @@ func EditKeys(path, participant, rotateID, revokeID string, expires time.Time) (
 	if f.Validate() != nil {
 		return "", info, ErrCredential
 	}
-	raw, e := json.MarshalIndent(f, "", "  ")
-	if e != nil || len(raw)+1 > MaxEnrollmentFileBytes {
-		return "", info, ErrCredential
-	}
-	temp, e := os.CreateTemp(filepath.Dir(path), ".keys-")
-	if e != nil {
-		return "", info, ErrCredential
-	}
-	defer os.Remove(temp.Name())
-	_, e = temp.Write(append(raw, '\n'))
-	if e == nil {
-		e = temp.Sync()
-	}
-	ce := temp.Close()
-	if e == nil {
-		e = ce
-	}
-	if e == nil {
-		e = os.Rename(temp.Name(), path)
-	}
-	if e != nil {
+	if WritePrivateJSON(path, f) != nil {
 		return "", info, ErrCredential
 	}
 	return token, info, nil
@@ -195,6 +174,8 @@ type KeyManager struct {
 	maxSessions        int
 	maxPerParticipant  int
 	failed, closed     bool
+	community          bool
+	reloadRejected     bool // protected by reloadMu
 	cancel             context.CancelFunc
 }
 type KeySession struct {
@@ -211,13 +192,21 @@ func NewKeyManager(path, registryPath string, d *Directory) (*KeyManager, error)
 }
 
 func NewKeyManagerWithLimits(path, registryPath string, d *Directory, maxSessions, maxPerParticipant int) (*KeyManager, error) {
+	return newKeyManager(path, registryPath, d, maxSessions, maxPerParticipant, false)
+}
+
+func NewCommunityKeyManager(path, registryPath string, d *Directory, maxSessions, maxPerParticipant int) (*KeyManager, error) {
+	return newKeyManager(path, registryPath, d, maxSessions, maxPerParticipant, true)
+}
+
+func newKeyManager(path, registryPath string, d *Directory, maxSessions, maxPerParticipant int, community bool) (*KeyManager, error) {
 	if d == nil || !d.gateway || maxSessions < 1 || maxPerParticipant < 1 || maxPerParticipant > maxSessions {
 		return nil, ErrCredential
 	}
 	m := &KeyManager{
 		path: path, registryPath: registryPath, directory: d,
 		records: map[string]KeyRecord{}, sessions: map[*KeySession]bool{},
-		maxSessions: maxSessions, maxPerParticipant: maxPerParticipant,
+		maxSessions: maxSessions, maxPerParticipant: maxPerParticipant, community: community,
 	}
 	if m.Reload() != nil {
 		return nil, ErrCredential
@@ -250,30 +239,55 @@ func (m *KeyManager) fail() {
 func (m *KeyManager) Reload() error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
-	r, e := ReadRegistry(m.registryPath)
-	if e != nil || m.directory.SyncGateway(r) != nil {
-		m.fail()
-		return ErrCredential
+	if err := m.reload(); err != nil {
+		if !m.community {
+			m.fail()
+		} else if !m.reloadRejected {
+			log.Print("Community access update rejected; keeping the last valid registry and keys")
+			m.reloadRejected = true
+		}
+		return err
 	}
+	if m.reloadRejected {
+		log.Print("Community access files are valid again")
+		m.reloadRejected = false
+	}
+	return nil
+}
+
+func (m *KeyManager) reload() error {
+	// CLI enrollment publishes the participant before its first key. Reading
+	// keys first avoids pairing the new key with a registry from before enrollment.
 	f, e := ReadKeys(m.path)
 	if e != nil {
-		m.fail()
+		return ErrCredential
+	}
+	registry, e := ReadRegistry(m.registryPath)
+	if e != nil {
 		return ErrCredential
 	}
 	next := map[string]KeyRecord{}
 	for _, r := range f.Keys {
-		m.directory.mu.RLock()
-		member := m.directory.byID[r.Participant]
-		m.directory.mu.RUnlock()
-		if member == nil {
-			m.fail()
-			return ErrCredential
-		}
 		next[r.ID] = r
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failed || m.closed {
+		return ErrCredential
+	}
+	if m.community {
+		for id, previous := range m.records {
+			current, ok := next[id]
+			if !ok || previous.Disabled && !current.Disabled {
+				return ErrCredential
+			}
+			previous.Disabled = current.Disabled
+			if !sameKey(previous, current) {
+				return ErrCredential
+			}
+		}
+	}
+	if m.directory.publishGateway(registry, next, m.community) != nil {
 		return ErrCredential
 	}
 	m.records = next
@@ -298,7 +312,7 @@ func (m *KeyManager) recordValid(r KeyRecord) bool {
 }
 func (m *KeyManager) Authenticate(ctx context.Context, token []byte) (*KeySession, error) {
 	id, err := tokenID(string(token))
-	if err != nil || ctx.Err() != nil || m.Reload() != nil {
+	if err != nil || ctx.Err() != nil || m.Reload() != nil && !m.community {
 		return nil, ErrCredential
 	}
 	if ctx.Err() != nil {
@@ -362,7 +376,7 @@ func (s *KeySession) Release() {
 	delete(s.manager.sessions, s)
 }
 func (s *KeySession) Validate(ctx context.Context) error {
-	if ctx.Err() != nil || s.manager.Reload() != nil {
+	if ctx.Err() != nil || s.manager.Reload() != nil && !s.manager.community {
 		return ErrCredential
 	}
 	select {

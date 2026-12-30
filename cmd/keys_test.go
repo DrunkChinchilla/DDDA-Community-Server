@@ -2,10 +2,12 @@ package cmd
 
 import (
 	"bytes"
-	"github.com/atvaark/dragons-dogma-server/internal/testsupport"
-	"github.com/urfave/cli"
 	"strings"
 	"testing"
+
+	"github.com/atvaark/dragons-dogma-server/internal/testsupport"
+	"github.com/atvaark/dragons-dogma-server/modules/access"
+	"github.com/urfave/cli"
 )
 
 func keyCLI(args ...string) (string, error) {
@@ -50,6 +52,18 @@ func TestGatewayEnrollmentCLIWithoutVPN(t *testing.T) {
 	}
 	if _, e := loadClosedParticipants(path); e == nil {
 		t.Fatal("gateway registry admitted into raw direct mode")
+	}
+	for _, action := range []struct {
+		command string
+		blocked bool
+	}{{"revoke", true}, {"unblock", false}} {
+		if _, err := keyCLI("participants", action.command, "--file", path, "--participant", "A"); err != nil {
+			t.Fatal(err)
+		}
+		registry, err := access.ReadRegistry(path)
+		if err != nil || registry.Participants[0].Revoked != action.blocked || registry.Participants[1].Revoked {
+			t.Fatalf("%s changed the wrong status: %v", action.command, err)
+		}
 	}
 	plan := t.TempDir() + "/plan.json"
 	if _, e := keyCLI("trial", "plan", "--participants", path, "--sender", "A", "--recipient", "B", "--run", "key-gateway", "--phase", "send", "--approval", "automatic", "--output", plan); e != nil {

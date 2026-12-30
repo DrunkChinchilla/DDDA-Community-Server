@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/atvaark/dragons-dogma-server/modules/access"
@@ -16,7 +15,7 @@ const directTransport = access.TransportDirect
 
 type participantConfig = access.Registry
 
-var ParticipantsCommand = cli.Command{Name: "participants", Usage: "Offline enrollment configuration; never creates credentials or contacts GOG", Subcommands: []cli.Command{
+var ParticipantsCommand = cli.Command{Name: "participants", Usage: "Local enrollment administration; does not create credentials or contact GOG", Subcommands: []cli.Command{
 	{Name: "id", Flags: []cli.Flag{cli.StringFlag{Name: "gogUserId"}}, Action: func(ctx *cli.Context) error {
 		id, err := access.ConvertProfileID(ctx.String("gogUserId"))
 		if err != nil {
@@ -33,6 +32,7 @@ var ParticipantsCommand = cli.Command{Name: "participants", Usage: "Offline enro
 		return json.NewEncoder(ctx.App.Writer).Encode(cfg)
 	}},
 	{Name: "revoke", Flags: []cli.Flag{cli.StringFlag{Name: "file"}, cli.StringFlag{Name: "participant"}}, Action: revokeParticipant},
+	{Name: "unblock", Flags: []cli.Flag{cli.StringFlag{Name: "file"}, cli.StringFlag{Name: "participant"}}, Action: unblockParticipant},
 }}
 
 func readParticipantConfig(path string, missingOK bool) (participantConfig, error) {
@@ -61,8 +61,7 @@ func readParticipantConfig(path string, missingOK bool) (participantConfig, erro
 	return cfg, cfg.Validate()
 }
 
-// Mutations are offline, serialized and atomically published. Running servers
-// intentionally do not hot-reload this file; stop and revoke the peer first.
+// Mutations are serialized and atomically published.
 func editParticipantConfig(path string, create bool, edit func(*participantConfig) error) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("participant file required")
@@ -90,27 +89,7 @@ func editParticipantConfig(path string, create bool, edit func(*participantConfi
 	if err = cfg.Validate(); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil || len(b)+1 > access.MaxEnrollmentFileBytes {
-		return errors.New("configuration cannot be encoded within limit")
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".participants-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(append(b, '\n'))
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return access.WritePrivateJSON(path, cfg)
 }
 
 func addParticipant(ctx *cli.Context) error {
@@ -130,10 +109,21 @@ func addParticipant(ctx *cli.Context) error {
 	})
 }
 func revokeParticipant(ctx *cli.Context) error {
+	return setParticipantRevoked(ctx, true)
+}
+
+func unblockParticipant(ctx *cli.Context) error {
+	return setParticipantRevoked(ctx, false)
+}
+
+func setParticipantRevoked(ctx *cli.Context, revoked bool) error {
 	return editParticipantConfig(ctx.String("file"), false, func(cfg *participantConfig) error {
+		if !revoked && cfg.Transport != access.TransportGateway {
+			return errors.New("unblock requires an Access Key registry")
+		}
 		for i := range cfg.Participants {
 			if cfg.Participants[i].Participant == ctx.String("participant") {
-				cfg.Participants[i].Revoked = true
+				cfg.Participants[i].Revoked = revoked
 				return nil
 			}
 		}

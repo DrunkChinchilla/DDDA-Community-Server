@@ -107,7 +107,11 @@ func runGateway(c *cli.Context) (returnErr error) {
 	if _, e = tls.LoadX509KeyPair(cfg.NativeCert, cfg.NativeKey); e != nil {
 		return errors.New("native TLS certificate unavailable; compatibility must be established separately")
 	}
-	keys, e := access.NewKeyManagerWithLimits(cfg.Keys, cfg.Participants, directory, gatewayConfig.MaxConnections, cfg.MaxPerParticipant)
+	newKeys := access.NewKeyManagerWithLimits
+	if mode == access.Community {
+		newKeys = access.NewCommunityKeyManager
+	}
+	keys, e := newKeys(cfg.Keys, cfg.Participants, directory, gatewayConfig.MaxConnections, cfg.MaxPerParticipant)
 	if e != nil {
 		return access.ErrCredential
 	}

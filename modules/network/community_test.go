@@ -1,17 +1,30 @@
 package network
 
 import (
-	"github.com/atvaark/dragons-dogma-server/internal/testsupport"
-	"github.com/atvaark/dragons-dogma-server/modules/access"
-	"github.com/atvaark/dragons-dogma-server/modules/db"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/atvaark/dragons-dogma-server/internal/testsupport"
+	"github.com/atvaark/dragons-dogma-server/modules/access"
+	"github.com/atvaark/dragons-dogma-server/modules/db"
+	"github.com/atvaark/dragons-dogma-server/modules/tunnel"
 )
 
 func communityFixture(t *testing.T) gatewayFixture {
 	f := testsupport.Keys(t)
+	f.Manager.Close()
+	manager, err := access.NewCommunityKeyManager(f.KeyPath, f.RegistryPath, f.Directory, 64, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Manager = manager
+	t.Cleanup(manager.Close)
 	outer, native := testsupport.Cert(t, "gateway.test"), testsupport.Cert(t, "native.test")
 	path := filepath.Join(t.TempDir(), "synthetic.community.db")
 	d, e := db.OpenCommunity(path, db.RewardStorageOptions{})
@@ -21,6 +34,140 @@ func communityFixture(t *testing.T) gatewayFixture {
 	t.Cleanup(func() { d.Close() })
 	cfg := ServerConfig{GatewayOnly: true, Mode: access.Community, Identity: f.Directory, AccessPolicy: access.CommunityPolicy{Directory: f.Directory}, CertFile: native.CertPath, KeyFile: native.KeyPath, BindAddress: "127.0.0.1", EmptyUnknownUserAreas: true}
 	return startTestGateway(t, f, outer, native, cfg, d, d, path)
+}
+
+func TestCommunityHotAccessUpdates(t *testing.T) {
+	g := communityFixture(t)
+	a := authClaimClient(t, g.connector(t, g.auth.TokenA).Addr().String(), g.native.Roots, "0200000000000001", true)
+	b := authClaimClient(t, g.connector(t, g.auth.TokenB).Addr().String(), g.native.Roots, "0200000000000002", true)
+	readTarget(t, a, queuedTarget)
+	sendQueue(t, a, queuedTarget, automaticArea(), true)
+
+	registry, err := access.ReadRegistry(g.auth.RegistryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishFile := func(path string, raw []byte) {
+		t.Helper()
+		if err := access.WritePrivateJSON(path, json.RawMessage(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish := func() {
+		t.Helper()
+		if err := access.WritePrivateJSON(g.auth.RegistryPath, registry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := func(ctx context.Context, token string) error {
+		conn, err := g.client.Dial(ctx, []byte(token), tunnel.Probe)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started, finished := make(chan struct{}), make(chan error, 1)
+	go func() {
+		if err := probe(ctx, g.auth.TokenA); err != nil {
+			finished <- err
+			close(started)
+			return
+		}
+		close(started)
+		for ctx.Err() == nil {
+			if err := probe(ctx, g.auth.TokenA); err != nil && ctx.Err() == nil {
+				finished <- fmt.Errorf("unrelated connection interrupted: %w", err)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		finished <- nil
+	}()
+	defer func() {
+		cancel()
+		if err := <-finished; err != nil {
+			t.Error(err)
+		}
+	}()
+	<-started
+
+	c := access.Enrollment{Participant: "c", GalaxyUser: "0200000000000003", GOGUserID: "3", IDSource: access.ProfileUserSource}
+	registry.Participants = append(registry.Participants, c)
+	registry.Participants[1].Revoked = true
+	registry.Participants[2].IDSource = ""
+	publish()
+	if g.auth.Manager.Reload() == nil || g.auth.Directory.TargetState(queuedTarget) != access.TargetUnknown {
+		t.Fatal("invalid update published")
+	}
+	readTarget(t, b, automaticB) // No partial revocation.
+
+	originalKeys, err := os.ReadFile(g.auth.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = access.EditKeys(g.auth.KeyPath, "orphan", "", "", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	registry.Participants[1].Revoked = false
+	registry.Participants[2] = c
+	publish()
+	if g.auth.Manager.Reload() == nil || g.auth.Directory.TargetState(queuedTarget) != access.TargetUnknown {
+		t.Fatal("registry published despite an unregistered key owner")
+	}
+	publishFile(g.auth.KeyPath, originalKeys)
+	token, info, err := access.EditKeys(g.auth.KeyPath, "c", "", "", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := func(token string) *ClientConn {
+		return authClaimClient(t, g.connector(t, token).Addr().String(), g.native.Roots, c.GalaxyUser, true)
+	}
+	before := client(token)
+	if area, _ := readTarget(t, before, queuedTarget); *area != *automaticArea() {
+		t.Fatal("enrollment did not expose the queued reward")
+	}
+
+	registry.Participants[2].Revoked = true
+	publish()
+	expectClosed(t, before) // Periodic reload closes an idle stream.
+	if probe(context.Background(), token) == nil {
+		t.Fatal("blocked participant authenticated")
+	}
+	registry.Participants[2].Revoked = false
+	publish()
+	unblocked := client(token)
+	next, nextInfo, err := access.EditKeys(g.auth.KeyPath, "c", info.ID, "", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := client(next)
+	expectClosed(t, unblocked)
+	beforeRevocation, err := os.ReadFile(g.auth.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = access.EditKeys(g.auth.KeyPath, "", "", nextInfo.ID, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	expectClosed(t, active)
+	revokedKeys, err := os.ReadFile(g.auth.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishFile(g.auth.KeyPath, beforeRevocation)
+	if g.auth.Manager.Reload() == nil {
+		t.Fatal("key file rollback was accepted")
+	}
+	for _, revoked := range []string{token, next} {
+		if probe(context.Background(), revoked) == nil {
+			t.Fatal("revoked credential authenticated")
+		}
+	}
+	publishFile(g.auth.KeyPath, revokedKeys)
+	readTarget(t, a, automaticA)
+	readTarget(t, b, automaticB)
 }
 func TestCommunitySimultaneousPlayersAndRepeatedExchange(t *testing.T) {
 	g := communityFixture(t)

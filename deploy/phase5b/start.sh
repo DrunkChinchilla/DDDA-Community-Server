@@ -4,8 +4,9 @@ umask 077
 install_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 gateway="$install_dir/gateway"
 template="$install_dir/community.json.in"
-if [ ! -f "$template" ]; then
- template=/opt/ddda5b/community.json.in
+if [ ! -f "$template" ] || [ ! -r "$template" ] || [ ! -s "$template" ] || [ -L "$template" ]; then
+ echo "Expected a readable, nonempty template at $template" >&2
+ exit 1
 fi
 cd /etc/ddda5a
 case "${DDDA_BIND_IP:-}" in
@@ -39,5 +40,7 @@ case ${1:-run} in
 esac
 cd /var/log/ddda5b
 run=$(mktemp -d run.XXXXXXXX)
+exec 9>"$run/.active"
+flock -n -x 9
 sed -e "s/@RUN@/$run/g" -e "s/@LISTEN@/$listen/g" "$template" > "$run/config.json"
 exec "$gateway" gateway --config "$PWD/$run/config.json" --allowRemoteGateway
